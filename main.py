@@ -7,56 +7,111 @@ import streamlit as st
 
 
 ROOT = Path(__file__).resolve().parent
-DATA_PATH = ROOT / "data-4-cleaned.csv"
-MODEL_PATH = ROOT / "knn_model.joblib"
-SCALER_PATH = ROOT / "scaler.joblib"
+DATA_PATH = ROOT / "data-4.csv"
+MODEL_PATH = ROOT / "detector_model.joblib"
 
-MODEL_FEATURES = [
-    "total_keystrokes",
+# Inputs behind about 94% of the forest's feature importance.
+MAIN_INPUTS = [
     "inter_key_std_ms",
-    "backspace_ratio",
+    "median_inter_key_ms",
     "paste_char_ratio",
+    "backspace_ratio",
+    "total_keystrokes",
     "time_on_problem_min",
     "time_to_first_key_ms",
 ]
 
+# The remaining model inputs: optional in the form, medians by default.
+OTHER_INPUTS = [
+    "pause_ratio",
+    "max_continuous_type_sec",
+    "comment_ratio",
+    "blank_line_ratio",
+    "avg_identifier_len",
+    "pass_attempt_ratio",
+    "run_count",
+    "edit_bursts",
+    "paste_events",
+    "todo_count",
+    "submit_minute_of_day",
+]
+NUMERIC_INPUTS = [*MAIN_INPUTS, *OTHER_INPUTS]
+
+# Calculated from the raw columns, for charts and tables only.
+# The saved model pipeline calculates its own ratios from the raw inputs.
+ENGINEERED_FEATURES = ["relative_typing_variability", "keys_per_min"]
+EXPLORE_FEATURES = [*ENGINEERED_FEATURES, *MAIN_INPUTS]
+
+RATIO_INPUTS = {
+    "paste_char_ratio", "backspace_ratio", "pause_ratio",
+    "comment_ratio", "blank_line_ratio", "pass_attempt_ratio",
+}
+COUNT_INPUTS = {
+    "total_keystrokes", "run_count", "edit_bursts",
+    "paste_events", "todo_count", "submit_minute_of_day",
+}
+# These two are denominators in the ratio features, so they cannot be zero.
+MIN_VALUES = {"median_inter_key_ms": 1.0, "time_on_problem_min": 0.1}
+
 DISPLAY_NAMES = {
+    "relative_typing_variability": "Relative typing variability",
+    "keys_per_min": "Keystrokes per minute",
     "total_keystrokes": "Total keystrokes",
     "inter_key_std_ms": "Inter-key std (ms)",
+    "median_inter_key_ms": "Median inter-key gap (ms)",
     "backspace_ratio": "Backspace ratio",
     "paste_char_ratio": "Paste character ratio",
     "time_on_problem_min": "Time on problem (min)",
     "time_to_first_key_ms": "Time to first key (ms)",
+    "pause_ratio": "Pause ratio",
+    "max_continuous_type_sec": "Longest typing stretch (s)",
+    "comment_ratio": "Comment ratio",
+    "blank_line_ratio": "Blank line ratio",
+    "avg_identifier_len": "Average identifier length",
+    "pass_attempt_ratio": "Pass/attempt ratio",
+    "run_count": "Run count",
+    "edit_bursts": "Edit bursts",
+    "paste_events": "Paste events",
+    "todo_count": "TODO count",
+    "submit_minute_of_day": "Submit time (minute of day)",
 }
+
+
+def add_ratio_features(data: pd.DataFrame) -> pd.DataFrame:
+    return data.assign(
+        relative_typing_variability=data["inter_key_std_ms"] / data["median_inter_key_ms"],
+        keys_per_min=data["total_keystrokes"] / data["time_on_problem_min"],
+    )
 
 
 @st.cache_data
 def load_data() -> pd.DataFrame:
     data = pd.read_csv(DATA_PATH)
-    required = [*MODEL_FEATURES, "ai_score"]
-    missing = sorted(set(required) - set(data.columns))
+    numeric = [*NUMERIC_INPUTS, "ai_score"]
+    missing = sorted({*numeric, "editor_type"} - set(data.columns))
     if missing:
         raise ValueError(f"Dataset is missing required columns: {', '.join(missing)}")
 
-    # Repair numeric fields before any filtering, charting, or prediction.
-    for column in required:
-        data[column] = pd.to_numeric(data[column], errors="coerce")
-        data[column] = data[column].replace([np.inf, -np.inf], np.nan)
-        data[column] = data[column].fillna(data[column].median())
+    # Drop rows without a grade instead of guessing one.
+    data["ai_score"] = pd.to_numeric(data["ai_score"], errors="coerce")
     data = data.dropna(subset=["ai_score"]).copy()
+
+    # Repair numeric fields before any filtering, charting, or prediction.
+    for column in NUMERIC_INPUTS:
+        values = pd.to_numeric(data[column], errors="coerce").replace([np.inf, -np.inf], np.nan)
+        if column in MIN_VALUES:
+            values = values.where(values > 0)
+        data[column] = values.fillna(values.median())
     data["backspace_ratio"] = data["backspace_ratio"].clip(0, 1)
     data["paste_char_ratio"] = data["paste_char_ratio"].clip(0, 1)
     data["ai_score"] = data["ai_score"].clip(0, 100)
-
-    # Convert any remaining text columns to numeric category codes.
-    for column in data.select_dtypes(include=["object", "string", "category"]):
-        data[column] = data[column].astype("category").cat.codes
-    return data
+    data["editor_type"] = data["editor_type"].fillna("other")
+    return add_ratio_features(data)
 
 
 @st.cache_resource
-def load_artifacts():
-    return joblib.load(MODEL_PATH), joblib.load(SCALER_PATH)
+def load_model():
+    return joblib.load(MODEL_PATH)
 
 
 def inject_styles() -> None:
@@ -103,6 +158,7 @@ def inject_styles() -> None:
             color: #ffffff;
             border: 1px solid #0f4fa8;
         }
+        [data-testid="stButton"] button p { color: #ffffff; }
         [data-testid="stButton"] button:hover {
             background: #0f4fa8;
             color: #ffffff;
@@ -123,7 +179,7 @@ def sidebar() -> str:
                 "Min score", min_value=0, max_value=100, value=0
             )
             filter_feature = st.selectbox(
-                "Filter rows by feature", MODEL_FEATURES,
+                "Filter rows by feature", EXPLORE_FEATURES,
                 format_func=lambda value: DISPLAY_NAMES[value],
             )
             values = load_data()[filter_feature]
@@ -136,7 +192,9 @@ def sidebar() -> str:
             )
         else:
             st.markdown("## About")
-            st.caption("Score = mean of k nearest submissions.")
+            st.caption(
+                "Score = average prediction of the random forest's decision trees."
+            )
     return page
 
 
@@ -162,7 +220,7 @@ def explore_page(df: pd.DataFrame) -> None:
     filtered = df.copy()
     min_score = st.session_state.get("min_score", 0)
     filtered = filtered[filtered["ai_score"] >= min_score]
-    filter_feature = st.session_state.get("filter_feature", MODEL_FEATURES[0])
+    filter_feature = st.session_state.get("filter_feature", EXPLORE_FEATURES[0])
     low, high = st.session_state.get(
         "filter_range", (float(df[filter_feature].min()), float(df[filter_feature].max()))
     )
@@ -201,7 +259,14 @@ def explore_page(df: pd.DataFrame) -> None:
         st.caption("Average suspicion score by behavioral telemetry bands.")
         pattern_feature = st.selectbox(
             "Typing pattern",
-            ["inter_key_std_ms", "backspace_ratio", "paste_char_ratio", "time_to_first_key_ms"],
+            [
+                "relative_typing_variability",
+                "keys_per_min",
+                "inter_key_std_ms",
+                "backspace_ratio",
+                "paste_char_ratio",
+                "time_to_first_key_ms",
+            ],
             format_func=lambda value: DISPLAY_NAMES[value],
         )
         if filtered.empty:
@@ -227,16 +292,16 @@ def explore_page(df: pd.DataFrame) -> None:
             table.set_index("pattern_band")[["avg_ai_score"]],
             y_label="Average AI score",
         )
-        st.dataframe(table.round(2), hide_index=True, use_container_width=True)
+        st.dataframe(table.round(2), hide_index=True, width="stretch")
         return
     elif query == "feature correlation with AI score":
         st.subheader("Correlation between telemetry features and AI score")
-        correlations = filtered[[*MODEL_FEATURES, "ai_score"]].corr()["ai_score"].drop("ai_score")
+        correlations = filtered[[*EXPLORE_FEATURES, "ai_score"]].corr()["ai_score"].drop("ai_score")
         correlations.index = [DISPLAY_NAMES[name] for name in correlations.index]
         st.bar_chart(correlations.rename("Pearson correlation"), y_label="Correlation")
         st.dataframe(
             correlations.rename("Pearson correlation").to_frame().round(3),
-            use_container_width=True,
+            width="stretch",
         )
         return
     else:
@@ -247,110 +312,94 @@ def explore_page(df: pd.DataFrame) -> None:
             return
         graph_feature = st.selectbox(
             "Graph feature",
-            MODEL_FEATURES,
+            EXPLORE_FEATURES,
             format_func=lambda value: DISPLAY_NAMES[value],
         )
         graph_data = filtered[[graph_feature, "ai_score"]].rename(
             columns={graph_feature: DISPLAY_NAMES[graph_feature], "ai_score": "AI score"}
         )
         st.scatter_chart(graph_data, x=DISPLAY_NAMES[graph_feature], y="AI score")
-        st.dataframe(filtered, hide_index=True, use_container_width=True)
+        st.dataframe(filtered, hide_index=True, width="stretch")
         return
 
     st.subheader(f"Bar chart · avg ai_score by {x_label}")
     st.bar_chart(chart_data, height=230, y_label="Average AI score")
     st.subheader("Result table")
     st.caption(f"{' · '.join(table.columns)}")
-    st.dataframe(table.round(2), hide_index=True, use_container_width=True)
+    st.dataframe(table.round(2), hide_index=True, width="stretch")
     st.caption(f"{len(filtered)} repaired rows are included after filtering.")
 
 
+def telemetry_input(feature: str, df: pd.DataFrame) -> float:
+    default = float(df[feature].median())
+    minimum = MIN_VALUES.get(feature, 0.0)
+    if feature in RATIO_INPUTS:
+        return st.number_input(
+            DISPLAY_NAMES[feature], min_value=0.0, max_value=1.0,
+            value=default, step=0.01, format="%.3f",
+        )
+    if feature in COUNT_INPUTS:
+        return float(st.number_input(
+            DISPLAY_NAMES[feature], min_value=0, value=int(default), step=1,
+        ))
+    return st.number_input(
+        DISPLAY_NAMES[feature], min_value=minimum, value=default, step=1.0,
+    )
+
+
 def predict_page(df: pd.DataFrame) -> None:
-    model, scaler = load_artifacts()
+    model = load_model()
     st.title("Page 2 · Predict")
     st.subheader("Telemetry inputs")
     st.caption("Enter the telemetry captured for one submission.")
 
-    defaults = {
-        "total_keystrokes": int(df["total_keystrokes"].median()),
-        "inter_key_std_ms": int(df["inter_key_std_ms"].median()),
-        "backspace_ratio": float(df["backspace_ratio"].median()),
-        "paste_char_ratio": float(df["paste_char_ratio"].median()),
-        "time_on_problem_min": float(df["time_on_problem_min"].median()),
-        "time_to_first_key_ms": int(df["time_to_first_key_ms"].median()),
-    }
     inputs = {}
     columns = st.columns(2)
-    for index, feature in enumerate(MODEL_FEATURES):
+    for index, feature in enumerate(MAIN_INPUTS):
         with columns[index % 2]:
-            if feature in {"backspace_ratio", "paste_char_ratio"}:
-                inputs[feature] = st.number_input(
-                    DISPLAY_NAMES[feature],
-                    min_value=0.0,
-                    max_value=1.0,
-                    value=defaults[feature],
-                    step=0.01,
-                    format="%.3f",
-                )
-            else:
-                inputs[feature] = st.number_input(
-                    DISPLAY_NAMES[feature],
-                    min_value=0.0,
-                    value=float(defaults[feature]),
-                    step=1.0,
-                )
+            inputs[feature] = telemetry_input(feature, df)
 
-    if st.button("Predict", type="primary", use_container_width=False):
-        values = pd.DataFrame([inputs], columns=MODEL_FEATURES)
-        scaled = scaler.transform(values)
-        prediction = float(model.predict(scaled)[0])
-        score = int(np.clip(np.rint(prediction), 0, 100))
-        st.session_state["prediction"] = score
-
-    if "prediction" in st.session_state:
-        st.markdown(
-            f'<div class="score-card">Suspicion score: {st.session_state["prediction"]}/100</div>',
-            unsafe_allow_html=True,
-        )
-        display_neighbor_count = min(4, model._fit_X.shape[0])
-        st.subheader(f"{display_neighbor_count} closest past submissions")
-        values = pd.DataFrame([inputs], columns=MODEL_FEATURES)
-        scaled_input = scaler.transform(values)
-        distances, model_indices = model.kneighbors(
-            scaled_input, n_neighbors=display_neighbor_count
+    with st.expander("More telemetry (optional, small effect on the score)"):
+        st.caption("Fields you leave unchanged use the dataset's typical value.")
+        columns = st.columns(2)
+        for index, feature in enumerate(OTHER_INPUTS):
+            with columns[index % 2]:
+                inputs[feature] = telemetry_input(feature, df)
+        editors = sorted(df["editor_type"].unique())
+        inputs["editor_type"] = st.selectbox(
+            "Editor", editors, index=editors.index(df["editor_type"].mode()[0])
         )
 
-        # The model was fitted on a training split, so map its internal row
-        # indices back to the corresponding rows in the complete CSV.
-        training_rows = scaler.inverse_transform(model._fit_X)
-        csv_rows = df[MODEL_FEATURES].to_numpy(dtype=float)
-        nearest_indices = []
-        for training_index in model_indices[0]:
-            matches = np.where(
-                np.isclose(csv_rows, training_rows[training_index], rtol=1e-5, atol=1e-8).all(axis=1)
-            )[0]
-            if len(matches) == 0:
-                raise ValueError("A model neighbor could not be matched to the current CSV.")
-            nearest_indices.append(matches[0])
+    if st.button("Predict", type="primary", width="content"):
+        submission = pd.DataFrame([inputs])
+        prediction = float(model.predict(submission)[0])
+        # Keep the inputs with the score, so an edited form never shows an old score.
+        st.session_state["result"] = {
+            "inputs": inputs,
+            "score": int(np.clip(np.rint(prediction), 0, 100)),
+            "variability": inputs["inter_key_std_ms"] / inputs["median_inter_key_ms"],
+            "speed": inputs["total_keystrokes"] / inputs["time_on_problem_min"],
+        }
 
-        nearest = df.iloc[nearest_indices].copy()
-        nearest.insert(0, "rank", range(1, len(nearest) + 1))
-        nearest.insert(2, "distance", distances[0])
-        nearest.insert(3, "used", ["Yes" if rank <= model.n_neighbors else "Context"
-                                   for rank in nearest["rank"]])
-        nearest = nearest[["rank", "ai_score", "distance", "used"]].rename(
-            columns={
-                "rank": "#",
-                "ai_score": "AI score",
-                "distance": "Euclidean distance",
-                "used": "Used in prediction",
-            }
-        )
-        st.dataframe(
-            nearest.round({"Euclidean distance": 3}),
-            hide_index=True,
-            use_container_width=True,
-        )
+    result = st.session_state.get("result")
+    if result is None:
+        return
+    if result["inputs"] != inputs:
+        st.info("The inputs changed. Click Predict to update the score.")
+        return
+
+    st.markdown(
+        f'<div class="score-card">Suspicion score: {result["score"]}/100</div>',
+        unsafe_allow_html=True,
+    )
+    st.caption(
+        f'Relative typing variability: {result["variability"]:.2f} '
+        f'(dataset median {df["relative_typing_variability"].median():.2f}) · '
+        f'Keystrokes per minute: {result["speed"]:.0f} '
+        f'(dataset median {df["keys_per_min"].median():.0f})'
+    )
+
+    st.caption("This score is a reason to look closer, not proof of AI use.")
 
 
 def main() -> None:
