@@ -108,6 +108,13 @@ def load_data() -> pd.DataFrame:
     data["editor_type"] = data["editor_type"].fillna("other")
     return add_ratio_features(data)
 
+def column_ratio(X):
+    X = np.asarray(X)
+    return X[:, [0]] / X[:, [1]]
+
+
+def ratio_name(function_transformer, feature_names_in):
+    return ["ratio"]
 
 @st.cache_resource
 def load_model():
