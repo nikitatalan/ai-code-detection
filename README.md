@@ -2,7 +2,7 @@
 
 A Streamlit app that gives a programming submission a **suspicion score from 0 to 100** for AI-generated code, based on how the code was typed.
 
-**Live demo:** [aicodedetectorforut.streamlit.app](https://ai-code-detection.streamlit.app)
+**Live demo:** [ai-code-detection.streamlit.app](https://ai-code-detection.streamlit.app)
 
 ![Predict page](docs/predict_page.png)
 
